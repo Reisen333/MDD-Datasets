@@ -269,3 +269,210 @@ final_plot <- ggplot(data = summary_data,
          axis.title = element_text(face = "bold"),
          legend.position = "top")
 print(final_plot)
+
+
+#figure 5F box plot and bar plot
+library(Matrix)
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+setwd("C:/R/Rworking/抑郁症数据/GSE213982")
+
+counts <- readMM("GSE213982_combined_counts_matrix.mtx.gz")
+
+genes <- read.csv("GSE213982_combined_counts_matrix_genes_rows.csv.gz", header = TRUE)
+cells <- read.csv("GSE213982_combined_counts_matrix_cells_columns.csv.gz", header = TRUE)
+
+rownames(counts) <- genes$x
+colnames(counts) <- cells$x
+
+cell_meta <- data.frame(barcode = colnames(counts), stringsAsFactors = FALSE)
+parts <- strsplit(cell_meta$barcode, ".", fixed = TRUE)
+cell_meta$sample <- vapply(parts, `[`, character(1), 1)
+cell_meta$cell_type <- vapply(parts, `[`, character(1), 3)
+cell_meta$cell_subtype <- vapply(parts, `[`, character(1), 4)
+
+cond <- read.csv("sample_condition.csv", stringsAsFactors = FALSE)
+cond$group <- ifelse(cond$group == "Case", "MDD", "Control")
+keep <- cell_meta$sample %in% cond$sample
+counts <- counts[, keep]
+cell_meta <- cell_meta[keep, ]
+cell_meta <- left_join(cell_meta, cond, by = "sample")
+rownames(cell_meta) <- colnames(counts)
+
+sce <- CreateSeuratObject(counts = counts, meta.data = cell_meta,
+                          min.cells = 3, min.features = 100)
+sce[["percent.mt"]] <- PercentageFeatureSet(sce, pattern = "^MT-")
+sce <- subset(sce, subset = percent.mt < 5)
+sce <- NormalizeData(sce)
+
+saveRDS(sce, file = "GSE213982_seurat.rds")
+
+sce <- readRDS("GSE213982_seurat.rds")
+target <- c("ANO10", "HK2", "CCDC50")
+expr <- GetAssayData(sce, assay = "RNA", layer = "data")
+mat <- as.matrix(expr[target, , drop = FALSE])
+
+df <- data.frame(sample = sce$sample, group = sce$group, cell_type = sce$cell_type,
+                 t(mat), check.names = FALSE)
+
+pb_all <- do.call(rbind, lapply(target, function(g) {
+  pb <- tapply(df[, g], df$sample, mean)
+  grp <- tapply(df$group, df$sample, unique)
+  grp <- grp[names(pb)]
+  data.frame(sample = names(pb), group = grp, gene = g, pseudobulk_mean = as.numeric(pb))
+}))
+write.csv(pb_all, "GSE213982_三基因_pseudobulk.csv", row.names = FALSE)
+
+pb_ct <- do.call(rbind, lapply(target, function(g) {
+  do.call(rbind, lapply(unique(df$cell_type), function(ct) {
+    d <- df[df$cell_type == ct, ]
+    pb <- tapply(d[, g], d$sample, mean)
+    grp <- tapply(d$group, d$sample, unique)
+    grp <- grp[names(pb)]
+    data.frame(sample = names(pb), group = grp, cell_type = ct, gene = g,
+               pseudobulk_mean = as.numeric(pb))
+  }))
+}))
+write.csv(pb_ct, "GSE213982_三基因_pseudobulk_ct.csv", row.names = FALSE)
+
+fc <- do.call(rbind, lapply(target, function(g) {
+  do.call(rbind, lapply(unique(df$cell_type), function(ct) {
+    d <- pb_ct[pb_ct$gene == g & pb_ct$cell_type == ct, ]
+    m_ctrl <- mean(d$pseudobulk_mean[d$group == "Control"])
+    m_mdd <- mean(d$pseudobulk_mean[d$group == "MDD"])
+    data.frame(gene = g, cell_type = ct,
+               log2FC = log2((m_mdd + 0.001) / (m_ctrl + 0.001)),
+               FC = (m_mdd + 0.001) / (m_ctrl + 0.001))
+  }))
+}))
+write.csv(fc, "GSE213982_三基因_log2FC.csv", row.names = FALSE)
+
+utf8_path <- function(x) {
+  y <- iconv(x, from = "UTF-8", to = "UTF-8")
+  if (is.na(y)) {
+    stop("Cannot encode path as UTF-8: ", x)
+  }
+  y
+}
+
+data_dir <- utf8_path("C:/R/Rworking/抑郁症数据/GSE213982/废弃文件")
+
+pb_file <- utf8_path(file.path(data_dir, "GSE213~2.CSV"))
+fc_file <- utf8_path(file.path(data_dir, "GSE213~1.CSV"))
+
+pb <- read.csv(pb_file, check.names = FALSE)
+fc <- read.csv(fc_file, check.names = FALSE)
+
+ct_order <- c("ExN", "InN", "Oli", "Ast", "Mic", "OPC", "End", "Mix")
+group_order <- c("Control", "MDD")
+condition_palette <- c("Control" = "#497cc2", "MDD" = "#e50f4b")
+direction_palette <- c(
+  "up in MDD" = "#e50f4b",
+  "down in MDD" = "#497cc2"
+)
+
+pb_hk2 <- pb %>%
+  filter(gene == "HK2") %>%
+  mutate(
+    group = factor(group, levels = group_order),
+    pseudobulk_mean = as.numeric(pseudobulk_mean)
+  )
+
+wilcox_p <- wilcox.test(
+  pseudobulk_mean ~ group,
+  data = pb_hk2,
+  exact = FALSE
+)$p.value
+
+y_range <- range(pb_hk2$pseudobulk_mean, na.rm = TRUE)
+y_span <- diff(y_range)
+if (!is.finite(y_span) || y_span == 0) {
+  y_span <- max(abs(y_range), 1)
+}
+p_label_y <- y_range[2] + 0.12 * y_span
+
+p_box_hk2 <- ggplot(
+  pb_hk2,
+  aes(x = group, y = pseudobulk_mean, fill = group)
+) +
+  geom_boxplot(
+    width = 0.55,
+    outlier.shape = NA,
+    alpha = 0.9
+  ) +
+  annotate(
+    "text",
+    x = 1.5,
+    y = p_label_y,
+    label = paste0("Wilcoxon p = ", format.pval(
+      wilcox_p,
+      digits = 3,
+      eps = 1e-3
+    )),
+    size = 3.8
+  ) +
+  scale_fill_manual(values = condition_palette) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.05, 0.22))
+  ) +
+  labs(
+    title = "HK2 expression",
+    x = "Group",
+    y = "Pseudobulk mean (normalized RNA)"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "none"
+  )
+
+fc_hk2 <- fc %>%
+  filter(gene == "HK2") %>%
+  mutate(
+    cell_type = factor(cell_type, levels = ct_order),
+    log2FC = as.numeric(log2FC),
+    direction = ifelse(log2FC >= 0, "up in MDD", "down in MDD")
+  ) %>%
+  arrange(cell_type)
+
+p_fc_hk2 <- ggplot(
+  fc_hk2,
+  aes(x = cell_type, y = log2FC, fill = direction)
+) +
+  geom_col(width = 0.7, alpha = 0.9) +
+  geom_text(
+    data = fc_hk2 %>% filter(log2FC >= 0),
+    aes(label = sprintf("%.2f", log2FC)),
+    vjust = -0.35,
+    size = 3.3
+  ) +
+  geom_text(
+    data = fc_hk2 %>% filter(log2FC < 0),
+    aes(label = sprintf("%.2f", log2FC)),
+    vjust = 1.25,
+    size = 3.3
+  ) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  scale_fill_manual(values = direction_palette) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.12, 0.18))
+  ) +
+  labs(
+    title = "HK2 log2FC by cell type",
+    x = "Cell type",
+    y = "log2(MDD / Control)"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+p_combined <- (p_box_hk2 | p_fc_hk2) +
+  plot_annotation(tag_levels = "A")
+
+print(p_combined)

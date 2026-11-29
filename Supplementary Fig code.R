@@ -409,3 +409,322 @@ final_combined_plot <- plot_fluoxetine / plot_probiotics +
 print(final_combined_plot)
 
 
+
+
+#Supplementary Fig.9 ROC plot
+library(pROC)
+library(ggplot2)
+library(dplyr)
+data_dir <- Sys.getenv("MDD_ROC_DATA_DIR", unset = ".")
+output_dir <- Sys.getenv("MDD_ROC_OUTPUT_DIR", unset = ".")
+
+if (!dir.exists(data_dir)) {
+  stop("Input data directory does not exist: ", data_dir)
+}
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+if (!dir.exists(output_dir)) {
+  stop("Output directory cannot be created: ", output_dir)
+}
+
+dataset_spec <- data.frame(
+  dataset = c("GSE98793", "GSE76826"),
+  file = c("GSE98793.rds", "GSE76826.rds"),
+  expected_mdd = c(128L, 20L),
+  expected_control = c(64L, 12L),
+  stringsAsFactors = FALSE
+)
+
+group_order <- c("Control", "MDD")
+dataset_order <- dataset_spec$dataset
+dataset_colors <- c(
+  "GSE98793" = "#D93A49",
+  "GSE76826" = "#497cc2"
+)
+
+read_expression_rds <- function(filename, dataset) {
+  path <- file.path(data_dir, filename)
+  if (!file.exists(path)) {
+    stop("Missing input file for ", dataset, ": ", path)
+  }
+
+  expr <- readRDS(path)
+  expr <- as.matrix(expr)
+  if (is.null(rownames(expr)) || is.null(colnames(expr))) {
+    stop(dataset, " must have gene row names and sample column names.")
+  }
+  storage.mode(expr) <- "numeric"
+
+  hk2_rows <- which(rownames(expr) == "HK2")
+  if (length(hk2_rows) == 0L) {
+    stop(dataset, " does not contain HK2.")
+  }
+  if (length(hk2_rows) > 1L) {
+    warning(dataset, " contains duplicated HK2 rows; the first row will be used.")
+  }
+
+  expr
+}
+
+select_public_samples <- function(expr, dataset) {
+  sample_names <- colnames(expr)
+  keep <- grepl("^(control|MDD)", sample_names, ignore.case = TRUE)
+  if (!any(keep)) {
+    stop("No eligible control/MDD samples found for ", dataset)
+  }
+
+  selected_names <- sample_names[keep]
+  response <- factor(
+    ifelse(
+      grepl("^MDD", selected_names, ignore.case = TRUE),
+      "MDD",
+      "Control"
+    ),
+    levels = group_order
+  )
+
+  list(
+    sample_names = selected_names,
+    response = response
+  )
+}
+
+safe_best_coords <- function(roc_object) {
+  best <- pROC::coords(
+    roc_object,
+    x = "best",
+    best.method = "youden",
+    ret = c("threshold", "sensitivity", "specificity"),
+    transpose = FALSE
+  )
+  if (is.null(dim(best))) {
+    best <- as.data.frame(as.list(best), stringsAsFactors = FALSE)
+  } else {
+    best <- as.data.frame(best, stringsAsFactors = FALSE)
+  }
+
+  list(
+    threshold = as.numeric(best$threshold[1]),
+    sensitivity = as.numeric(best$sensitivity[1]),
+    specificity = as.numeric(best$specificity[1])
+  )
+}
+
+run_hk2_roc <- function(expr, dataset, expected_mdd, expected_control) {
+  selected <- select_public_samples(expr, dataset)
+  hk2_row <- which(rownames(expr) == "HK2")[1]
+  score <- as.numeric(expr[hk2_row, selected$sample_names, drop = TRUE])
+
+  if (anyNA(score) || any(!is.finite(score))) {
+    stop(dataset, " HK2 scores contain missing or non-finite values.")
+  }
+
+  n_mdd <- sum(selected$response == "MDD")
+  n_control <- sum(selected$response == "Control")
+  if (n_mdd != expected_mdd || n_control != expected_control) {
+    stop(
+      "Unexpected sample counts for ", dataset,
+      ": observed ", n_mdd, " MDD / ", n_control,
+      " Control; expected ", expected_mdd, " / ", expected_control
+    )
+  }
+
+  roc_object <- pROC::roc(
+    response = selected$response,
+    predictor = score,
+    levels = group_order,
+    direction = "<",
+    quiet = TRUE
+  )
+  auc_value <- as.numeric(pROC::auc(roc_object))
+  auc_ci <- as.numeric(pROC::ci.auc(roc_object, method = "delong"))
+  best <- safe_best_coords(roc_object)
+
+  curve <- as.data.frame(
+    pROC::coords(
+      roc_object,
+      x = "all",
+      ret = c("specificity", "sensitivity"),
+      transpose = FALSE
+    ),
+    stringsAsFactors = FALSE
+  ) %>%
+    mutate(
+      fpr = 1 - as.numeric(specificity),
+      tpr = as.numeric(sensitivity),
+      dataset = dataset
+    ) %>%
+    select(dataset, fpr, tpr)
+
+  summary <- data.frame(
+    analysis = "single_gene",
+    dataset = dataset,
+    assay = "public_bulk",
+    gene = "HK2",
+    direction = "higher expression expected in MDD",
+    n_mdd = n_mdd,
+    n_control = n_control,
+    auc = auc_value,
+    ci_low = auc_ci[1],
+    ci_high = auc_ci[3],
+    youden_threshold = best$threshold,
+    sensitivity = best$sensitivity,
+    specificity = best$specificity,
+    note = if (auc_value < 0.5) {
+      "AUC < 0.5 retained; no data-adaptive direction inversion"
+    } else {
+      "Expected MDD-oriented direction used"
+    },
+    stringsAsFactors = FALSE
+  )
+
+  list(summary = summary, curve = curve)
+}
+
+summary_rows <- list()
+curve_rows <- list()
+
+for (i in seq_len(nrow(dataset_spec))) {
+  spec <- dataset_spec[i, , drop = FALSE]
+  expr <- read_expression_rds(spec$file, spec$dataset)
+  result <- run_hk2_roc(
+    expr = expr,
+    dataset = spec$dataset,
+    expected_mdd = spec$expected_mdd,
+    expected_control = spec$expected_control
+  )
+  summary_rows[[i]] <- result$summary
+  curve_rows[[i]] <- result$curve
+}
+
+summary_df <- bind_rows(summary_rows)
+curve_df <- bind_rows(curve_rows)
+curve_df$dataset <- factor(curve_df$dataset, levels = dataset_order)
+
+legend_labels <- setNames(
+  paste0(
+    summary_df$dataset,
+    " (AUC = ",
+    sprintf("%.3f", summary_df$auc),
+    "; 95% CI ",
+    sprintf("%.3f", summary_df$ci_low),
+    "-",
+    sprintf("%.3f", summary_df$ci_high),
+    ")"
+  ),
+  summary_df$dataset
+)
+
+roc_plot <- ggplot(
+  curve_df,
+  aes(x = fpr, y = tpr, color = dataset)
+) +
+  geom_path(linewidth = 1.0) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    color = "grey55"
+  ) +
+  coord_equal(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    expand = FALSE
+  ) +
+  scale_color_manual(
+    values = dataset_colors,
+    breaks = dataset_order,
+    labels = legend_labels,
+    name = NULL
+  ) +
+  labs(
+    title = "HK2 ROC curves in GSE98793 and GSE76826",
+    subtitle = "Prespecified direction: higher HK2 expression indicates MDD",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "bottom",
+    legend.text = element_text(size = 10)
+  )
+
+summary_file <- file.path(
+  output_dir,
+  "ROC_AUC_HK2_GSE98793_GSE76826.csv"
+)
+curve_file <- file.path(
+  output_dir,
+  "ROC_curve_HK2_GSE98793_GSE76826.csv"
+)
+pdf_file <- file.path(
+  output_dir,
+  "ROC_curves_HK2_GSE98793_GSE76826.pdf"
+)
+png_file <- file.path(
+  output_dir,
+  "ROC_curves_HK2_GSE98793_GSE76826.png"
+)
+
+write.csv(summary_df, summary_file, row.names = FALSE)
+write.csv(curve_df, curve_file, row.names = FALSE)
+
+ggsave(
+  filename = pdf_file,
+  plot = roc_plot,
+  width = 9,
+  height = 7,
+  units = "in",
+  device = "pdf",
+  limitsize = FALSE
+)
+ggsave(
+  filename = png_file,
+  plot = roc_plot,
+  width = 9,
+  height = 7,
+  units = "in",
+  dpi = 300,
+  limitsize = FALSE
+)
+print(roc_plot)
+
+
+#Supplementary Fig.10 bubble plot
+library(dplyr)
+library(ggplot2)
+library(forcats)
+library(readr)
+pathway <- read_csv("验证实验通路富集结果.csv") %>% mutate(method = "验证实验")
+pathway <- pathway %>%
+  mutate(database = if_else(source %in% c("GO:BP", "GO:MF", "GO:CC"), "GO", source))
+significant_results <- pathway %>%
+  filter(adjusted_p_value < 0.05)
+top_n_value <- 20
+top_pathways_data <- significant_results %>%
+  group_by(database) %>%
+  top_n(top_n_value, wt = negative_log10_of_adjusted_p_value) %>%
+  ungroup()
+local_data <- top_pathways_data %>%
+  filter(database == "GO") %>%
+  arrange(intersection_size) %>%
+  mutate(term_name = fct_inorder(term_name))
+p_go <- ggplot(local_data, aes(x = intersection_size, y = term_name,
+                              color = negative_log10_of_adjusted_p_value,
+                              size = intersection_size)) +
+    geom_point(alpha = 0.8) +
+    scale_color_gradient(
+      low = "#497cc2", high = "#e50f4b",
+      name = "-log10(P.adj)") +
+    scale_size_continuous(range = c(3, 10), name = "Gene Count") +
+    theme_bw() +
+    theme(axis.text.y = element_text(size = 10),
+          axis.text.x = element_text(size = 10),
+          axis.title.y = element_blank(),
+          panel.grid.major.y = element_line(colour = "grey90", linetype = "dashed"),
+          panel.grid.major.x = element_line(colour = "grey95"),
+          panel.grid.minor = element_blank(),
+          plot.title = element_text(size = 12, face = "bold", hjust = 1)) +
+    labs(x = NULL, title = "GO")
+print(p_go)

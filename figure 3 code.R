@@ -66,6 +66,7 @@ annotation_row_df_custom <- data.frame(
   `-log10(Score)` = -log10(custom_heatmap_genes_df$Score),
   row.names = custom_heatmap_genes_df$Name)
 main_heatmap_colors <- colorRampPalette(c("#008000", "#f7f7f7", "#EE4B2B"))(100)
+#main_heatmap_colors <- colorRampPalette(c("#2166AC", "#F7F7F7", "#B2182B"))(100)换个配色
 annotation_colors_list_custom <- list(
   `Avg_logFC` = colorRampPalette(c("#4393c3", "white", "#d6604d"))(100),
   `-log10(Score)` = colorRampPalette(c("white", "#4393c3"))(100))
