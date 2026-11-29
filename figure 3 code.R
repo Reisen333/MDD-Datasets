@@ -220,5 +220,3 @@ final_line_plot <- (line_gse98793 | line_gse76826) / (line_fluoxetine | line_pro
   plot_annotation(theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 20)))
 print(final_line_plot)
 
-
-
